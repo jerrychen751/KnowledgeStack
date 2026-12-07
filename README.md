@@ -53,11 +53,12 @@ To try this example locally, follow [Getting started](#getting-started).
       write path  │                                   │  read path
   ┌───────────────▼──────────────┐   ┌────────────────▼────────────────┐
   │  SyncService                 │   │  AgentLoop                      │
-  │   UploadConnector            │   │   OpenAI Responses API          │
-  │   NotionConnector            │   │   ToolRegistry                  │
-  │   ConfluenceConnector        │   │    search_document_chunks       │
-  │   createChunks, 512 tokens   │   │    list_databases, list_tables  │
-  │   EmbeddingService, OpenAI   │   │    describe_tables, execute_sql │
+  │   UploadConnector            │   │   Google ADK LlmAgent           │
+  │   NotionConnector            │   │   OpenAI Responses API          │
+  │   ConfluenceConnector        │   │   ToolRegistry                  │
+  │   createChunks, 512 tokens   │   │    search_document_chunks       │
+  │   EmbeddingService, OpenAI   │   │    list_databases, list_tables  │
+  │                              │   │    describe_tables, execute_sql │
   └───────────────┬──────────────┘   └───────┬─────────────────┬───────┘
                   │                          │                 │
                   └────────────┬─────────────┘                 │
@@ -77,7 +78,7 @@ The browser talks to the Angular app's Express server, which forwards `/api/...`
 - **Frontend:** Angular 22 with signals, `@angular/ssr` on Express, TypeScript 6, one global stylesheet per feature, IBM Plex
 - **Backend:** NestJS 11, Node.js 24, Express
 - **Database:** PostgreSQL 17, pgvector, Prisma 7 with a split schema
-- **AI:** OpenAI Responses API, `text-embedding-3-small` at 1536 dimensions, LangChain text splitters, `js-tiktoken`
+- **AI:** Google Agent Development Kit (`@google/adk`), OpenAI Responses API, `text-embedding-3-small` at 1536 dimensions, LangChain text splitters, `js-tiktoken`
 - **Contract:** Zod 4 schemas in one workspace package, which both apps import and which derive every wire type
 - **Infrastructure:** Docker Compose, pnpm workspaces, GitHub Actions
 
@@ -114,7 +115,7 @@ There are two paths through the app. Adding a document makes its contents search
 
 1. The browser posts the question. The API sends the stream headers before the first search, so the browser must treat a stream that ends without a `done` frame as a failure.
 2. `CompactionService` measures the chat. A chat over either limit compacts first, and the browser receives the notes and the new context size.
-3. `AgentLoop` calls the OpenAI Responses API with the question, the instructions and the declared tools.
+3. `AgentLoop` runs a Google Agent Development Kit (ADK) agent, which calls the OpenAI Responses API with the question, the instructions and the declared tools.
 4. The model calls `search_document_chunks`. The API embeds the query with the same model that embedded the chunks, then ranks every chunk of that workspace by cosine distance and returns the nearest six.
 5. For a question about numbers, the model calls `list_databases`, then `list_tables`, then `describe_tables`. The last one returns the columns, the primary key, the foreign keys and five live sample rows. A name such as `cst_typ_cd` and an empty column comment state nothing; the sample rows state what the values look like.
 6. The model writes one SELECT and calls `execute_sql`. The API validates it, wraps it in `SELECT * FROM (...) AS query LIMIT 1000`, and runs it in a read-only transaction.

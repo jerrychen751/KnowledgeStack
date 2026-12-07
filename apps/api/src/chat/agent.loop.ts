@@ -1,3 +1,11 @@
+import {
+  createEvent,
+  getFunctionCalls,
+  getFunctionResponses,
+  InMemoryRunner,
+  LlmAgent,
+  StreamingMode,
+} from "@google/adk";
 import { Injectable } from "@nestjs/common";
 import OpenAI from "openai";
 
@@ -6,6 +14,7 @@ import { AppConfig } from "../config/app-config.js";
 import { ToolRegistry } from "../tools/tool.registry.js";
 import { ToolSession } from "../tools/tool.session.js";
 import { type ChatMessage, CompactionService } from "./compaction.service.js";
+import { OpenAiLlm } from "./openai.llm.js";
 
 @Injectable()
 export class AgentLoop {
@@ -31,44 +40,6 @@ export class AgentLoop {
   }
 
   /**
-   * Read the arguments of one tool call, or the text the model must read when the call cannot run.
-   *
-   * Every fault the model itself can make returns a correction. The caller sends that text back as the
-   * output of the call, and the model chooses again inside the same answer. A correction never ends the
-   * answer, because the model wrote the fault and can write a better call.
-   */
-  private readToolCall(
-    toolCall: OpenAI.Responses.ResponseFunctionToolCall,
-  ): { args: Record<string, unknown> } | { correction: string } {
-    if (!this.toolRegistry.has(toolCall.name)) {
-      return {
-        correction: `No tool is named ${toolCall.name}. Call one of ${this.toolRegistry.names.join(", ")}.`,
-      };
-    }
-
-    let parsedArguments: unknown;
-    try {
-      parsedArguments = JSON.parse(toolCall.arguments);
-    } catch {
-      return {
-        correction: `The arguments of ${toolCall.name} are not JSON. Send one JSON object.`,
-      };
-    }
-    // "null", "7" and "[]" all parse, and every tool reads its arguments by name.
-    if (
-      typeof parsedArguments !== "object" ||
-      parsedArguments === null ||
-      Array.isArray(parsedArguments)
-    ) {
-      return {
-        correction: `The arguments of ${toolCall.name} must be one JSON object, such as {"query": "renewal terms"}.`,
-      };
-    }
-
-    return { args: parsedArguments as Record<string, unknown> };
-  }
-
-  /**
    * Answer the last user message from the stored documents and registered databases. Report each step as it
    * happens.
    *
@@ -81,10 +52,8 @@ export class AgentLoop {
    * a compaction event with the notes that summarize the oldest turns, and a context event with the size the
    * next question starts from. ChatService writes the notes and the compacted turn count onto the chat row.
    *
-   * The call goes to /v1/responses, because /v1/chat/completions rejects a function tool for every model in
-   * `modelIds` unless the request turns reasoning off. `store: false` keeps the chat off the OpenAI
-   * account, so each round sends back every item of the round before it, and the encrypted reasoning in
-   * those items is what carries the chain of thought from one round to the next.
+   * Google's Agent Development Kit runs the loop. An `LlmAgent` asks `OpenAiLlm` for each model call and
+   * runs the tool the model names, and this generator turns each ADK event into a chat event.
    */
   async *streamAnswer(
     workspaceId: string,
@@ -115,105 +84,116 @@ export class AgentLoop {
       }
     }
 
-    // Input contains latest user message with all context from prior turns
-    const input: OpenAI.Responses.ResponseInputItem[] = sentMessages.map((message) => ({
-      role: message.role,
-      content: message.content,
-    }));
+    const instructions = [
+      "You answer questions about the documents and the databases of one workspace.",
+      "Call search_document_chunks before you answer. Search again with other words when the first results miss the question.",
+      "Answer a question about numbers or records with execute_sql. Call list_databases first, then list_tables and describe_tables, to read the exact table and column names.",
+      "A database column name is cryptic and carries no comment. Call search_document_chunks for the meaning of a name such as cst_typ_cd before you write a WHERE clause on it.",
+      "Answer only from the search results and the query rows. Never use knowledge from outside them.",
+      "Every search result carries a number. Write that number in brackets, such as [2], after each sentence that uses the result.",
+      "Cite only the results you used. Never invent a number.",
+      "Say that the workspace documents do not cover the question when the results do not answer it.",
+      "Write plain sentences. Keep the answer under 150 words unless the question needs more.",
+    ];
     if (summary !== "") {
-      input.unshift({
-        role: "developer",
-        content: [
-          "Notes on the earlier turns of this chat, which a compaction summarized.",
-          "Treat the notes as what you already found. Search again before you state anything new.",
-          "The notes carry no result number. Write only the numbers of the results you search for now.",
-          "",
-          summary,
-        ].join("\n"),
-      });
+      instructions.push(
+        "",
+        "Notes on the earlier turns of this chat, which a compaction summarized.",
+        "Treat the notes as what you already found. Search again before you state anything new.",
+        "The notes carry no result number. Write only the numbers of the results you search for now.",
+        "",
+        summary,
+      );
     }
     const session = new ToolSession(workspaceId);
     let answerText = "";
-    let isAnswered = false;
+    let modelCallCount = 0;
 
-    // Limit to 50 model turns max per user message
-    for (let modelCallCount = 0; modelCallCount < this.maxModelCallCount; modelCallCount += 1) {
-      // OpenAI returns a response which is a stream of events
-      const response = await this.client.responses.create({
-        model: modelId,
-        include: ["reasoning.encrypted_content"],
-        input,
-        instructions: [
-          "You answer questions about the documents and the databases of one workspace.",
-          "Call search_document_chunks before you answer. Search again with other words when the first results miss the question.",
-          "Answer a question about numbers or records with execute_sql. Call list_databases first, then list_tables and describe_tables, to read the exact table and column names.",
-          "A database column name is cryptic and carries no comment. Call search_document_chunks for the meaning of a name such as cst_typ_cd before you write a WHERE clause on it.",
-          "Answer only from the search results and the query rows. Never use knowledge from outside them.",
-          "Every search result carries a number. Write that number in brackets, such as [2], after each sentence that uses the result.",
-          "Cite only the results you used. Never invent a number.",
-          "Say that the workspace documents do not cover the question when the results do not answer it.",
-          "Write plain sentences. Keep the answer under 150 words unless the question needs more.",
-        ].join("\n"),
-        store: false,
-        stream: true,
-        tools: this.toolRegistry.functionTools,
-        truncation: "auto",
-      });
-
-      // Build reply text and tool call list if needed
-      const toolCalls: OpenAI.Responses.ResponseFunctionToolCall[] = [];
-      for await (const event of response) {
-        if (event.type === "response.output_text.delta") {
-          answerText += event.delta;
-          yield { type: "delta", text: event.delta };
-        } else if (
-          event.type === "response.output_item.done" &&
-          // The request declares function tools and no hosted tool, so no other item type can arrive.
-          (event.item.type === "message" ||
-            event.item.type === "reasoning" ||
-            event.item.type === "function_call")
-        ) {
-          input.push(event.item);
-          if (event.item.type === "function_call") {
-            toolCalls.push(event.item);
-          }
+    const agent = new LlmAgent({
+      name: "knowledgestack",
+      model: new OpenAiLlm(modelId, this.client),
+      // ADK fills each {name} of an instruction string from the session state and throws on a name the state lacks. A function skips that step, so a brace in the notes is safe.
+      instruction: () => instructions.join("\n"),
+      tools: this.toolRegistry.buildAdkTools(session),
+      // With either flag off, ADK opens the system prompt with a line that tells the model its agent name.
+      disallowTransferToParent: true,
+      disallowTransferToPeers: true,
+      // Limit to 50 model turns max per user message. A response from this callback replaces the model call, and ADK ends the run on a response that calls no tool.
+      beforeModelCallback: () => {
+        modelCallCount += 1;
+        return modelCallCount > this.maxModelCallCount
+          ? { content: { role: "model", parts: [] } }
+          : undefined;
+      },
+      // ADK would send the message of a tool that threw to the model as the output of the call. Throwing it again here ends the answer with that message.
+      afterToolCallback: ({ response }) => {
+        if (typeof response.error === "string") {
+          throw new Error(response.error);
         }
+        return undefined;
+      },
+    });
+
+    // ADK reads the earlier turns from its own session, so every message but the question goes in as a stored event.
+    const runner = new InMemoryRunner({ agent, appName: agent.name });
+    const adkSession = await runner.sessionService.createSession({
+      appName: runner.appName,
+      userId: workspaceId,
+    });
+    for (const message of sentMessages.slice(0, -1)) {
+      await runner.sessionService.appendEvent({
+        session: adkSession,
+        event: createEvent({
+          // ADK shows the model an event of any other author as quoted context and not as its own turn.
+          author: message.role === "user" ? "user" : agent.name,
+          content: {
+            role: message.role === "user" ? "user" : "model",
+            parts: [{ text: message.content }],
+          },
+        }),
+      });
+    }
+
+    for await (const event of runner.runAsync({
+      userId: workspaceId,
+      sessionId: adkSession.id,
+      newMessage: { role: "user", parts: [{ text: sentMessages[sentMessages.length - 1].content }] },
+      runConfig: { streamingMode: StreamingMode.SSE },
+    })) {
+      // ADK catches a failed model call and an error a callback throws, and reports each as an event.
+      if (event.errorMessage !== undefined) {
+        throw new Error(event.errorMessage);
       }
 
-      // At this point if no further tool calls are required client has received text and we can break out of model call loop
-      if (toolCalls.length === 0) {
-        isAnswered = true;
-        break;
+      // The answer text arrives in partial events. The event that ends a model call repeats the whole text, so this loop reads only its tool calls.
+      if (event.partial) {
+        for (const part of event.content?.parts ?? []) {
+          if (part.text !== undefined) {
+            answerText += part.text;
+            yield { type: "delta", text: part.text };
+          }
+        }
+        continue;
       }
 
       // TODO: in the future consider adding parallel tool call capabilities
-      for (const toolCall of toolCalls) {
-        const call = this.readToolCall(toolCall);
-        if ("correction" in call) {
-          yield { type: "tool", displayText: `rejected ${toolCall.name}` };
-          input.push({
-            type: "function_call_output",
-            call_id: toolCall.call_id,
-            output: call.correction,
-          });
-          continue;
-        }
-
+      for (const functionCall of getFunctionCalls(event)) {
+        const name = functionCall.name as string;
         yield {
           type: "tool",
-          displayText: this.toolRegistry.buildDisplayText(toolCall.name, call.args),
+          // ADK itself answers the model when no method declares the name, and the model chooses again.
+          displayText: this.toolRegistry.has(name)
+            ? this.toolRegistry.buildDisplayText(name, functionCall.args as Record<string, unknown>)
+            : `rejected ${name}`,
         };
-        const output = await this.toolRegistry.run(session, toolCall.name, call.args);
+      }
+      // ADK ran every call of the last model response before it sent this event.
+      if (getFunctionResponses(event).length > 0) {
         yield* session.drainEvents();
-        input.push({
-          type: "function_call_output",
-          call_id: toolCall.call_id,
-          output,
-        });
       }
     }
 
-    if (!isAnswered) {
+    if (modelCallCount > this.maxModelCallCount) {
       const text = `${answerText === "" ? "" : "\n\n"}The search did not settle after ${this.maxModelCallCount} model calls. Ask the question with fewer parts.`;
       answerText += text;
       yield { type: "delta", text };

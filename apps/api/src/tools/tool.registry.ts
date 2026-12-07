@@ -1,6 +1,6 @@
+import { BaseTool, type RunAsyncToolRequest } from "@google/adk";
 import { Injectable, Logger, type OnModuleInit } from "@nestjs/common";
 import { DiscoveryService, MetadataScanner } from "@nestjs/core";
-import type OpenAI from "openai";
 import { z } from "zod";
 
 import { ToolSession } from "./tool.session.js";
@@ -27,16 +27,37 @@ type RegisteredTool = {
   run(session: ToolSession, args: Record<string, unknown>): Promise<string>;
 };
 
+class AdkTool extends BaseTool {
+  constructor(
+    private readonly toolRegistry: ToolRegistry,
+    private readonly session: ToolSession,
+    private readonly definition: ToolDefinition,
+  ) {
+    super({ name: definition.name, description: definition.description });
+  }
+
+  // The JSON Schema goes out whole. ADK's FunctionTool would declare a genai Schema instead and drop additionalProperties from it, which a strict OpenAI function tool requires.
+  override _getDeclaration() {
+    return {
+      name: this.name,
+      description: this.description,
+      parametersJsonSchema: z.toJSONSchema(this.definition.parameters),
+    };
+  }
+
+  runAsync({ args }: RunAsyncToolRequest): Promise<string> {
+    return this.toolRegistry.run(this.session, this.name, args);
+  }
+}
+
 /**
  * Every tool the chat agent may call, read once at startup from the @Tool methods of the providers.
  *
- * AgentLoop sends `functionTools` with each request and calls `run` with the name the model chose.
- * An MCP server reports the same declarations and reaches the same methods.
+ * AgentLoop gives the ADK agent the tools of `buildAdkTools`, and each one calls `run` when the model
+ * names it. An MCP server reports the same declarations and reaches the same methods.
  */
 @Injectable()
 export class ToolRegistry implements OnModuleInit {
-  readonly functionTools: OpenAI.Responses.FunctionTool[] = [];
-
   private readonly byName = new Map<string, RegisteredTool>();
 
   /** Every tool name the model may call, in registration order. */
@@ -79,13 +100,6 @@ export class ToolRegistry implements OnModuleInit {
 
         const method = instance[methodName] as RegisteredTool["run"];
         this.byName.set(definition.name, { definition, run: method.bind(instance) });
-        this.functionTools.push({
-          type: "function",
-          name: definition.name,
-          description: definition.description,
-          strict: true,
-          parameters: z.toJSONSchema(definition.parameters),
-        });
       }
     }
 
@@ -111,10 +125,15 @@ export class ToolRegistry implements OnModuleInit {
     return name.replaceAll("_", " ");
   }
 
+  // Each tool holds the session of one answer, so the workspace of a call never comes from what the model wrote.
+  buildAdkTools(session: ToolSession): BaseTool[] {
+    return this.definitions.map((definition) => new AdkTool(this, session, definition));
+  }
+
   /**
-   * Run one call and return the text the model reads back. The name must be one the model read from
-   * functionTools. A tool that draws something beside the answer emits its frames on the session, so the
-   * caller must drain the session after this call returns.
+   * Run one call and return the text the model reads back. The name must be one of `names`. A tool that
+   * draws something beside the answer emits its frames on the session, so the caller must drain the
+   * session after this call returns.
    */
   async run(session: ToolSession, name: string, args: unknown): Promise<string> {
     const tool = this.read(name);

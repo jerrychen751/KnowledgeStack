@@ -2,10 +2,14 @@ packages:
   - "apps/*"
   - "packages/*"
 allowBuilds:
+  '@google/genai': false
   '@parcel/watcher': false
   '@prisma/engines': true
+  cpu-features: false
   esbuild: true
   lmdb: false
   msgpackr-extract: false
   prisma: true
+  protobufjs: false
   sharp: true
+  ssh2: false
